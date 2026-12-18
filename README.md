@@ -34,3 +34,11 @@
 - عداد المشاهدين هو عدد عناوين IP النشطة التي طلبت HLS خلال نافذة زمنية، وليس عدداً مؤكداً للأشخاص.
 - لم يتم إجراء اختبار بث فعلي على Railway؛ اختبر المصدر والموارد قبل الإنتاج.
 - لا يدعم التطبيق فك DRM أو تجاوز الحماية.
+
+
+## Low bitrate profiles (v1.3.1)
+Added 144p (256x144) and 240p (426x240) renditions for low-bandwidth connections. They are selectable per channel and included in the ABR master playlist.
+
+
+### Full-frame logo (v1.3.2)
+When logo position is set to `full`, the logo is scaled to exactly 100% of the input video frame width and height and overlaid at (0, 0), with no margins. This intentionally stretches the logo to the video frame aspect ratio.

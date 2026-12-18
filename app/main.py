@@ -97,6 +97,8 @@ async def stop_process(cid):
     processes.pop(cid, None)
 
 QUALITY_PRESETS = {
+    '144p': (256, 144, '180k', '48k'),
+    '240p': (426, 240, '350k', '64k'),
     '360p': (640, 360, '800k', '96k'),
     '480p': (854, 480, '1400k', '128k'),
     '720p': (1280, 720, '2800k', '128k'),
@@ -205,7 +207,7 @@ def build_ffmpeg(c, logo_path=None):
     graph_parts=[]
     if logo_path and Path(logo_path).exists():
         if logo_position == 'full':
-            graph_parts.append('[1:v][0:v]scale2ref=w=main_w:h=main_h[wm0][base]')
+            graph_parts.append('[1:v][0:v]scale2ref=w=main_w:h=main_h:flags=lanczos[wm0][base]')
         else:
             graph_parts.append(f'[1:v][0:v]scale2ref=w=main_w*{logo_width}/100:h=ow/mdar[wm0][base]')
         graph_parts.append(f'[wm0]format=rgba,colorchannelmixer=aa={logo_opacity:.3f}[wm]')
@@ -213,7 +215,7 @@ def build_ffmpeg(c, logo_path=None):
         elif logo_position == 'top-right': x,y='W-w-24','24'
         elif logo_position == 'bottom-left': x,y='24','H-h-24'
         elif logo_position == 'center': x,y='(W-w)/2','(H-h)/2'
-        elif logo_position == 'full': x,y='(W-w)/2','(H-h)/2'
+        elif logo_position == 'full': x,y='0','0'
         else: x,y='W-w-24','H-h-24'
         graph_parts.append(f'[base][wm]overlay=x={x}:y={y}:shortest=1:format=auto[vbase]')
         base_label='vbase'
