@@ -5,7 +5,6 @@ APP_DIR="${APP_DIR:-/opt/7cast}"
 DATA_DIR="${DATA_DIR:-/var/lib/7cast}"
 SERVICE_NAME="7cast"
 PORT="${PORT:-8080}"
-PASSWORD="11q2rrt4"
 
 if [[ "${EUID}" -ne 0 ]]; then
   echo "شغّل السكربت بصلاحيات root: sudo bash install.sh" >&2
@@ -26,6 +25,12 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y \
 mkdir -p "$APP_DIR" "$DATA_DIR"/{logs,hls,logos}
 cp -a "$SCRIPT_DIR/app" "$APP_DIR/"
 cp "$SCRIPT_DIR/requirements.txt" "$APP_DIR/requirements.txt"
+mkdir -p "$APP_DIR/app/assets/fonts"
+curl -fL --retry 3 https://raw.githubusercontent.com/googlefonts/zain/main/Fonts/TTF/Zain-Regular.ttf -o "$APP_DIR/app/assets/fonts/Zain-Regular.ttf"
+curl -fL --retry 3 https://raw.githubusercontent.com/googlefonts/zain/main/Fonts/TTF/Zain-Bold.ttf -o "$APP_DIR/app/assets/fonts/Zain-Bold.ttf"
+curl -fL --retry 3 https://raw.githubusercontent.com/googlefonts/zain/main/OFL.txt -o "$APP_DIR/app/assets/fonts/OFL.txt"
+mkdir -p "$APP_DIR/app/static/fonts"
+cp "$APP_DIR/app/assets/fonts/"*.ttf "$APP_DIR/app/static/fonts/"
 
 python3 -m venv "$APP_DIR/.venv"
 "$APP_DIR/.venv/bin/python" -m pip install --upgrade pip
@@ -60,7 +65,6 @@ echo
 echo "=============================================="
 echo "7CAST installed successfully"
 echo "Panel:    http://${SERVER_IP:-SERVER_IP}:${PORT}"
-echo "Password: ${PASSWORD}"
 echo "Data:     ${DATA_DIR}"
 echo "Service:  systemctl status ${SERVICE_NAME}"
 echo "Logs:     journalctl -u ${SERVICE_NAME} -f"
