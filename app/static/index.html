@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>7SEEN Restreamer</title><style>
+:root{color-scheme:dark;--bg:#090b12;--panel:#121827;--line:#293149;--txt:#edf1fc;--muted:#929db5;--accent:#7885ff;--green:#31d49a}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 85% 0,#1b2141,transparent 42%),var(--bg);color:var(--txt);font-family:Tahoma,Arial}
+main{max-width:1100px;margin:32px auto;padding:0 16px}.head{display:flex;justify-content:space-between;align-items:center;margin-bottom:22px}.brand{font-weight:900;font-size:24px}.brand b{color:#8792ff}.pill{border:1px solid var(--line);border-radius:30px;padding:8px 12px;color:#b7c0d7;font-size:12px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.card{background:linear-gradient(145deg,#151b2b,#0e1320);border:1px solid var(--line);border-radius:17px;padding:20px;min-width:0}h2{font-size:16px;margin:0 0 16px}
+label{display:block;color:var(--muted);font-size:12px;margin:12px 0 7px}input,select,textarea{width:100%;padding:12px;background:#090e19;border:1px solid #2b344c;border-radius:9px;color:var(--txt);outline:none}input:focus,select:focus,textarea:focus{border-color:var(--accent)}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:10px}button{padding:11px 14px;border:0;border-radius:9px;font-weight:800;cursor:pointer}.primary{background:linear-gradient(110deg,#6678ff,#8a5cf6);color:white}.ghost{background:#252e43;color:#e2e8f7}.danger{background:#42232e;color:#ffb1bd}.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:15px}.hint{font-size:11px;color:var(--muted);line-height:1.8}
+.channels{display:grid;gap:10px}.channel{padding:14px;border:1px solid var(--line);border-radius:12px;background:#0c1220}.chhead{display:flex;justify-content:space-between;align-items:center;gap:10px}.chname{font-weight:800}.state{font-size:11px;color:var(--muted)}.state.on{color:var(--green)}.churl{direction:ltr;text-align:left;overflow-wrap:anywhere;font-size:11px;color:#9ba8c4;margin-top:9px}.wide{grid-column:1/-1}#msg{color:#b7c3ff;font-size:12px;margin-top:12px;min-height:20px}details{margin-top:12px;padding:12px;background:#0b101c;border:1px solid var(--line);border-radius:10px}summary{cursor:pointer;color:#c7d0e5;font-size:12px;font-weight:bold}
+@media(max-width:760px){.grid{grid-template-columns:1fr}.wide{grid-column:auto}.head{align-items:flex-start;gap:10px;flex-direction:column}.row{grid-template-columns:1fr}}
+</style></head><body><main>
+<header class="head"><div class="brand">7SEEN <b>RESTREAMER</b></div><div class="pill">MULTI CHANNEL · AUTO WATERMARK</div></header>
+<div class="grid">
+<section class="card">
+<h2>إضافة قناة جديدة</h2>
+<label>رمز الإدارة</label><input id="token" type="password" placeholder="ADMIN_TOKEN">
+<label>اسم القناة</label><input id="name" placeholder="مثلاً: Sports 1">
+<label>رابط المصدر</label><input id="source" placeholder="https://example.com/live.m3u8">
+<label>وجهة البث</label><input id="destination" placeholder="rtmp://server/app/stream-key">
+<label>رفع الشعار العام PNG / WEBP</label><input id="logo" type="file" accept=".png,.webp,.jpg,.jpeg">
+<div class="row">
+<div><label>موضع الشعار</label><select id="position"><option value="br">أسفل اليمين</option><option value="bl">أسفل اليسار</option><option value="tr">أعلى اليمين</option><option value="tl">أعلى اليسار</option><option value="center">الوسط</option></select></div>
+<div><label>عرض الشعار من عرض المصدر (%)</label><input id="logo_percent" type="number" min="2" max="60" value="15"></div>
+</div>
+<div class="row"><div><label>الشفافية</label><input id="opacity" type="number" min=".05" max="1" step=".05" value=".85"></div><div><label>الهامش px</label><input id="margin" type="number" min="0" max="500" value="24"></div></div>
+<details><summary>Headers للمصادر المحمية</summary>
+<label>User-Agent</label><input id="user_agent" placeholder="Mozilla/5.0 ...">
+<label>Referer</label><input id="referer" placeholder="https://site.example/">
+<label>Origin</label><input id="origin" placeholder="https://site.example">
+<label>Custom Headers (كل سطر Name: Value)</label><textarea id="custom_headers" rows="3" placeholder="Authorization: Bearer TOKEN&#10;Cookie: session=..."></textarea>
+</details>
+<div class="actions"><button class="primary" onclick="addChannel()">إضافة القناة</button><button class="ghost" onclick="uploadLogo()">رفع الشعار</button></div><div id="msg"></div>
+<p class="hint">الشعار يتغير حجمه تلقائياً نسبةً إلى عرض الفيديو الأصلي. القيمة الافتراضية 15% ويمكن تعديلها لكل قناة.</p>
+</section>
+<section class="card">
+<h2>القنوات المضافة</h2><div id="channels" class="channels">جارٍ التحميل...</div>
+<div class="actions"><button class="ghost" onclick="loadChannels()">تحديث القائمة</button></div>
+<p class="hint">كل قناة تعمل بعملية FFmpeg مستقلة. حد القنوات الافتراضي 12 ويمكن تغييره عبر MAX_CHANNELS، لكن قدرة Railway الفعلية تحدد العدد الممكن.</p>
+</section>
+<section class="card wide">
+<h2>تغيير مصدر قناة أثناء البث</h2>
+<label>معرّف القناة</label><input id="switch_id" placeholder="اضغط زر تغيير المصدر من بطاقة القناة لملء هذا الحقل">
+<label>رابط المصدر الجديد</label><input id="new_source" placeholder="https://new-source.example/live.m3u8">
+<details><summary>Headers للمصدر الجديد (اختياري)</summary>
+<label>User-Agent</label><input id="new_ua">
+<label>Referer</label><input id="new_referer">
+<label>Origin</label><input id="new_origin">
+<label>Custom Headers</label><textarea id="new_headers" rows="2"></textarea>
+</details>
+<div class="actions"><button class="primary" onclick="switchSource()">تحديث المصدر</button></div>
+<p class="hint">إذا القناة تعمل، يعاد تشغيل FFmpeg الخاص بها فقط لإعادة فتح المصدر؛ قد يحدث انقطاع قصير. بقية القنوات لا تتأثر. التحويل الصفري الانقطاع يحتاج بنية relay/failover أكثر تقدماً.</p>
+</section>
+</div></main>
+<script>
+const $=id=>document.getElementById(id), token=()=>$('token').value, hdr=()=>({'X-Admin-Token':token()});
+function say(t){$('msg').textContent=t}
+async function req(url,opts={}){opts.headers={...(opts.headers||{}),...hdr()};let r=await fetch(url,opts),j=await r.json();if(!r.ok)throw Error(j.detail||'حدث خطأ');return j}
+async function uploadLogo(){try{let f=$('logo').files[0];if(!f)throw Error('اختر ملف الشعار');let d=new FormData();d.append('file',f);await req('/api/logo',{method:'POST',body:d});say('تم رفع الشعار')}catch(e){say(e.message)}}
+async function addChannel(){try{
+ if($('logo').files.length) await uploadLogo();
+ let d=new FormData();['name','source','destination','position','logo_percent','opacity','margin','user_agent','referer','origin','custom_headers'].forEach(k=>d.append(k,$(k).value));
+ let j=await req('/api/channels',{method:'POST',body:d});say('تمت إضافة القناة: '+j.channel.name);loadChannels();
+}catch(e){say(e.message)}}
+async function loadChannels(){try{let list=await req('/api/channels');$('channels').innerHTML='';
+ if(!list.length){$('channels').textContent='لا توجد قنوات بعد';return}
+ list.forEach(c=>{let el=document.createElement('div');el.className='channel';
+ let head=document.createElement('div');head.className='chhead';
+ let name=document.createElement('div');name.className='chname';name.textContent=c.name;
+ let state=document.createElement('div');state.className='state'+(c.running?' on':'');state.textContent=c.running?'● يعمل':'● متوقف';
+ head.append(name,state);el.append(head);
+ let url=document.createElement('div');url.className='churl';url.textContent=c.source;el.append(url);
+ let acts=document.createElement('div');acts.className='actions';
+ [['تشغيل',()=>action('/api/channels/'+c.id+'/start','POST')],['إيقاف',()=>action('/api/channels/'+c.id+'/stop','POST')],['تغيير المصدر',()=>{$('switch_id').value=c.id;$('new_source').value=c.source;window.scrollTo({top:document.body.scrollHeight,behavior:'smooth'})}],['حذف',()=>del(c.id)]].forEach(([t,fn])=>{let b=document.createElement('button');b.className=t==='حذف'?'danger':'ghost';b.textContent=t;b.onclick=fn;acts.append(b)});el.append(acts);$('channels').append(el);
+ });
+}catch(e){$('channels').textContent=e.message}}
+async function action(url,method){try{await req(url,{method});say('تم تنفيذ العملية');loadChannels()}catch(e){say(e.message)}}
+async function del(id){if(!confirm('حذف القناة؟'))return;try{await req('/api/channels/'+id,{method:'DELETE'});say('تم حذف القناة');loadChannels()}catch(e){say(e.message)}}
+async function switchSource(){try{let d=new FormData();['new_source','new_ua','new_referer','new_origin','new_headers'].forEach(k=>d.append(({new_source:'source',new_ua:'user_agent',new_referer:'referer',new_origin:'origin',new_headers:'custom_headers'})[k],$(k).value));
+ let j=await req('/api/channels/'+$('switch_id').value+'/source',{method:'PATCH',body:d});say(j.message);loadChannels();
+}catch(e){say(e.message)}}
+loadChannels();
+</script></body></html>
