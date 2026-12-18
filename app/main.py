@@ -1,7 +1,9 @@
-import os, json, uuid, asyncio, signal, shutil
+import os, json, uuid, asyncio, signal, shutil, time, re
 from pathlib import Path
 from typing import Optional
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Header
+from collections import defaultdict
+import psutil
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Header, Request
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -9,21 +11,38 @@ DATA = Path(os.getenv('DATA_DIR', '/data'))
 LOGOS, HLS, LOGS = DATA/'logos', DATA/'hls', DATA/'logs'
 for p in (LOGOS, HLS, LOGS): p.mkdir(parents=True, exist_ok=True)
 DB_FILE = DATA/'channels.json'
-app = FastAPI(title='7CAST HLS Restreamer', docs_url=None, redoc_url=None)
+app = FastAPI(title='7CAST Professional Restreamer', docs_url=None, redoc_url=None)
 app.mount('/static', StaticFiles(directory='app/static'), name='static')
 app.mount('/hls', StaticFiles(directory=str(HLS), check_dir=False), name='hls')
 ADMIN_TOKEN = os.getenv('ADMIN_TOKEN', '')
 processes = {}
+# Active HLS client IPs, refreshed by playlist/segment requests.
+viewers = defaultdict(dict)
+VIEWER_TTL = int(os.getenv('VIEWER_TTL', '45'))
+_net_prev = None
+_net_prev_at = None
 
+@app.middleware('http')
+async def count_hls_clients(request: Request, call_next):
+    path = request.url.path
+    parts = path.strip('/').split('/')
+    response = await call_next(request)
+    if response.status_code < 400 and len(parts) >= 3 and parts[0] == 'hls':
+        cid = parts[1]
+        ip = request.client.host if request.client else 'unknown'
+        viewers[cid][ip] = time.time()
+    return response
 
 def authorize(token: Optional[str]):
-    if ADMIN_TOKEN and token != ADMIN_TOKEN: raise HTTPException(401, 'رمز الإدارة غير صحيح')
+    if ADMIN_TOKEN and token != ADMIN_TOKEN:
+        raise HTTPException(401, 'رمز الإدارة غير صحيح')
 
 def load_channels():
     try:
         data = json.loads(DB_FILE.read_text(encoding='utf-8'))
         return data if isinstance(data, list) else []
-    except Exception: return []
+    except Exception:
+        return []
 
 def save_channels(channels):
     tmp = DB_FILE.with_suffix('.tmp')
@@ -35,11 +54,11 @@ def get_channel(cid):
     if not c: raise HTTPException(404, 'القناة غير موجودة')
     return c
 
-def safe_url(value):
+def safe_url(value, label='المصدر', allowed=None):
     value = (value or '').strip()
-    allowed = ('http://','https://','rtmp://','rtmps://','rtsp://','rtsps://','srt://','udp://','tcp://','rtp://')
-    if not value.lower().startswith(allowed) or any(x in value for x in ('\n','\r','\x00',' ')):
-        raise HTTPException(400, 'رابط المصدر غير صالح أو بروتوكوله غير مدعوم')
+    schemes = allowed or ('http://','https://','rtmp://','rtmps://','rtsp://','rtsps://','srt://','udp://','tcp://','rtp://')
+    if not value.lower().startswith(schemes) or any(x in value for x in ('\n','\r','\x00',' ', '|')):
+        raise HTTPException(400, f'رابط {label} غير صالح أو بروتوكوله غير مدعوم')
     return value
 
 def clean_header(name, value):
@@ -56,7 +75,8 @@ def build_headers(ua, referer, origin, custom):
         if line.strip():
             if ':' not in line: raise HTTPException(400, 'صيغة Header يجب أن تكون Name: Value')
             pairs.append(clean_header(*line.split(':',1)))
-    if len(pairs)>40 or sum(len(k)+len(v) for k,v in pairs)>8192: raise HTTPException(400, 'Headers أكبر من الحد المسموح')
+    if len(pairs)>40 or sum(len(k)+len(v) for k,v in pairs)>8192:
+        raise HTTPException(400, 'Headers أكبر من الحد المسموح')
     return ''.join(f'{k}: {v}\r\n' for k,v in pairs)
 
 def process_alive(cid):
@@ -72,40 +92,137 @@ async def stop_process(cid):
         except Exception:
             try: os.killpg(p.pid, signal.SIGKILL)
             except ProcessLookupError: pass
-    processes.pop(cid,None)
+    processes.pop(cid, None)
+
+QUALITY_PRESETS = {
+    '360p': (640, 360, '800k', '96k'),
+    '480p': (854, 480, '1400k', '128k'),
+    '720p': (1280, 720, '2800k', '128k'),
+    '1080p': (1920, 1080, '5000k', '192k'),
+    '1440p': (2560, 1440, '9000k', '192k'),
+}
+
+def normalize_qualities(value):
+    if isinstance(value, str):
+        values = [x.strip().lower() for x in value.split(',') if x.strip()]
+    elif isinstance(value, list):
+        values = [str(x).strip().lower() for x in value if str(x).strip()]
+    else:
+        values = []
+    selected = [q for q in QUALITY_PRESETS if q in values]
+    if not selected:
+        selected = ['720p']
+    return selected
 
 def build_ffmpeg(c):
-    source=c['source']; headers=build_headers(c.get('user_agent',''),c.get('referer',''),c.get('origin',''),c.get('custom_headers',''))
-    is_http=source.lower().startswith(('http://','https://'))
-    if headers and not is_http: raise HTTPException(400,'Headers تعمل مع مصادر HTTP(S) فقط')
+    source=c['source']
+    headers=build_headers(c.get('user_agent',''),c.get('referer',''),c.get('origin',''),c.get('custom_headers',''))
+    if headers and not source.lower().startswith(('http://','https://')):
+        raise HTTPException(400,'Headers تعمل مع مصادر HTTP(S) فقط')
     logos=list(LOGOS.glob('watermark.*'))
     if not logos: raise HTTPException(400,'ارفع صورة الشعار أولاً')
     logo=logos[0]
-    # Stretch watermark to the exact video frame; alpha=1 means fully opaque.
-    filt='[1:v][0:v]scale2ref=w=main_w:h=main_h[wm0][base];[wm0]format=rgba,colorchannelmixer=aa=1[wm];[base][wm]overlay=0:0:shortest=1:format=auto[v]'
     outdir=HLS/c['id']; outdir.mkdir(parents=True,exist_ok=True)
-    playlist=outdir/'index.m3u8'
-    segment=str(outdir/'seg_%06d.ts')
+    qualities=normalize_qualities(c.get('qualities', ['720p']))
+    for q in qualities:
+        (outdir/q).mkdir(parents=True,exist_ok=True)
+    hls_time=max(2,min(10,int(c.get('hls_time',4))))
+    hls_size=max(3,min(30,int(c.get('hls_list_size',8))))
+
+    # Watermark fills the entire source frame. The same processed frame is then
+    # split into the requested ABR renditions, preserving aspect ratio per rendition.
+    graph=(
+        '[1:v][0:v]scale2ref=w=main_w:h=main_h[wm0][base];'
+        '[wm0]format=rgba,colorchannelmixer=aa=1[wm];'
+        '[base][wm]overlay=x=(W-w)/2:y=(H-h)/2:shortest=1:format=auto[vbase];'
+    )
+    graph += f"[vbase]split={len(qualities)}" + ''.join(f'[v{i}in]' for i in range(len(qualities))) + ';'
+    for i,q in enumerate(qualities):
+        w,h,_,_=QUALITY_PRESETS[q]
+        graph += f'[v{i}in]scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1[v{i}];'
+    graph=graph.rstrip(';')
+
     cmd=['ffmpeg','-hide_banner','-loglevel','warning','-nostdin','-y']
     if headers: cmd += ['-headers',headers]
     if c.get('user_agent','').strip(): cmd += ['-user_agent',c['user_agent'].strip()]
     if c.get('referer','').strip(): cmd += ['-referer',c['referer'].strip()]
     if source.lower().startswith(('rtsp://','rtsps://')): cmd += ['-rtsp_transport','tcp']
-    cmd += ['-i',source,'-loop','1','-i',str(logo),'-filter_complex',filt,'-map','[v]','-map','0:a?','-c:v','libx264','-preset','ultrafast','-tune','zerolatency','-pix_fmt','yuv420p','-g','50','-keyint_min','50','-sc_threshold','0','-c:a','aac','-b:a','128k','-ar','44100','-f','hls','-hls_time',str(max(2,int(c.get('hls_time',4)))),'-hls_list_size',str(max(3,int(c.get('hls_list_size',8)))),'-hls_flags','delete_segments+append_list+independent_segments+omit_endlist','-hls_segment_filename',segment,str(playlist)]
+    cmd += ['-i',source,'-loop','1','-i',str(logo),'-filter_complex',graph]
+    var_entries=[]
+    for i,q in enumerate(qualities):
+        cmd += ['-map',f'[v{i}]','-map','0:a:0?']
+        var_entries.append(f'v:{i},a:{i},name:{q}')
+    cmd += ['-c:v','libx264','-preset','ultrafast','-tune','zerolatency','-pix_fmt','yuv420p',
+            '-g','50','-keyint_min','50','-sc_threshold','0','-c:a','aac','-ar','44100']
+    for i,q in enumerate(qualities):
+        _,_,vb,ab=QUALITY_PRESETS[q]
+        cmd += [f'-b:v:{i}',vb,f'-maxrate:v:{i}',vb,f'-bufsize:v:{i}',str(int(vb[:-1])*2)+'k',f'-b:a:{i}',ab]
+
+    rtmp=c.get('rtmp_destination','').strip()
+    hls_slave=(
+        f"[f=hls:hls_time={hls_time}:hls_list_size={hls_size}:"
+        f"hls_flags=delete_segments+append_list+independent_segments+omit_endlist:"
+        f"master_pl_name=index.m3u8:var_stream_map={' '.join(x.replace(':', chr(92)*2+':') for x in var_entries)}:"
+        f"hls_segment_filename={outdir}/%v/seg_%06d.ts]"
+        f"{outdir}/%v/index.m3u8"
+    )
+    if rtmp:
+        rtmp=safe_url(rtmp,'وجهة RTMP',('rtmp://','rtmps://'))
+        # Tee keeps one encode pipeline and fans it out to adaptive HLS and optional RTMP(S).
+        cmd += ['-f','tee',hls_slave+f"|[f=flv:onfail=ignore]{rtmp}"]
+    else:
+        cmd += ['-f','hls','-hls_time',str(hls_time),'-hls_list_size',str(hls_size),
+                '-hls_flags','delete_segments+append_list+independent_segments+omit_endlist',
+                '-master_pl_name','index.m3u8','-var_stream_map',' '.join(var_entries),
+                '-hls_segment_filename',str(outdir/'%v'/'seg_%06d.ts'),str(outdir/'%v'/'index.m3u8')]
     return cmd
 
 async def start_process(c):
     cid=c['id']; await stop_process(cid)
     outdir=HLS/cid; outdir.mkdir(parents=True,exist_ok=True)
-    # Remove stale playlist/segments so clients never read segments from an earlier run.
-    for f in outdir.glob('*'): f.unlink(missing_ok=True)
+    for f in outdir.rglob('*'):
+        if f.is_file(): f.unlink(missing_ok=True)
     cmd=build_ffmpeg(c)
     log=open(LOGS/f'{cid}.log','ab',buffering=0)
-    try: proc=await asyncio.create_subprocess_exec(*cmd,stdout=asyncio.subprocess.DEVNULL,stderr=log,start_new_session=True)
+    try:
+        proc=await asyncio.create_subprocess_exec(*cmd,stdout=asyncio.subprocess.DEVNULL,stderr=log,start_new_session=True)
     except Exception as e:
         log.close(); raise HTTPException(500,f'تعذر تشغيل FFmpeg: {e}')
     processes[cid]=proc
     return proc
+
+def human_bytes(value):
+    value=float(value); units=['B','KB','MB','GB','TB']
+    for unit in units:
+        if value<1024 or unit=='TB': return f'{value:.1f} {unit}'
+        value/=1024
+
+def network_stats():
+    global _net_prev, _net_prev_at
+    now=time.monotonic(); counters=psutil.net_io_counters()
+    current=(counters.bytes_recv,counters.bytes_sent)
+    if _net_prev is None:
+        rx=tx=0.0
+    else:
+        elapsed=max(.001,now-_net_prev_at)
+        rx=max(0,current[0]-_net_prev[0])/elapsed
+        tx=max(0,current[1]-_net_prev[1])/elapsed
+    _net_prev,_net_prev_at=current,now
+    return {'download_bps':round(rx*8,2),'upload_bps':round(tx*8,2),
+            'download_rate':human_bytes(rx)+'/s','upload_rate':human_bytes(tx)+'/s',
+            'received_total':human_bytes(counters.bytes_recv),'sent_total':human_bytes(counters.bytes_sent)}
+
+def process_stats(cid):
+    p=processes.get(cid)
+    if not p or p.returncode is not None: return {'cpu_percent':0,'memory_mb':0}
+    try:
+        proc=psutil.Process(p.pid)
+        children=proc.children(recursive=True)
+        items=[proc]+children
+        cpu=sum(x.cpu_percent(interval=None) for x in items if x.is_running())
+        mem=sum(x.memory_info().rss for x in items if x.is_running())
+        return {'cpu_percent':round(cpu,1),'memory_mb':round(mem/1024/1024,1)}
+    except (psutil.NoSuchProcess,psutil.AccessDenied): return {'cpu_percent':0,'memory_mb':0}
 
 @app.get('/',response_class=HTMLResponse)
 def home(): return Path('app/static/index.html').read_text(encoding='utf-8')
@@ -115,8 +232,28 @@ def health(): return {'status':'ok','ffmpeg':shutil.which('ffmpeg') is not None}
 
 @app.get('/api/channels')
 def list_channels(x_admin_token: Optional[str]=Header(default=None)):
-    authorize(x_admin_token)
-    return [{'id':c['id'],'name':c['name'],'source':c['source'],'running':process_alive(c['id']),'hls_url':f"/hls/{c['id']}/index.m3u8",'playlist_ready':(HLS/c['id']/'index.m3u8').exists()} for c in load_channels()]
+    authorize(x_admin_token); result=[]; now=time.time()
+    for c in load_channels():
+        active={ip:ts for ip,ts in viewers[c['id']].items() if now-ts<=VIEWER_TTL}
+        viewers[c['id']]=active
+        result.append({'id':c['id'],'name':c['name'],'source':c['source'],'rtmp_destination':c.get('rtmp_destination',''),
+            'running':process_alive(c['id']),'hls_url':f"/hls/{c['id']}/index.m3u8",'playlist_ready':(HLS/c['id']/'index.m3u8').exists(),
+            'qualities':normalize_qualities(c.get('qualities',['720p'])),'hls_time':c.get('hls_time',4),'hls_list_size':c.get('hls_list_size',8),
+            'user_agent':c.get('user_agent',''),'referer':c.get('referer',''),'origin':c.get('origin',''),'custom_headers':c.get('custom_headers',''),
+            'active_clients':len(active),**process_stats(c['id'])})
+    return result
+
+@app.get('/api/stats')
+def stats(x_admin_token: Optional[str]=Header(default=None)):
+    authorize(x_admin_token); now=time.time(); channels=load_channels(); total=0
+    for c in channels:
+        active={ip:ts for ip,ts in viewers[c['id']].items() if now-ts<=VIEWER_TTL}
+        viewers[c['id']]=active; total+=len(active)
+    net=network_stats(); vm=psutil.virtual_memory(); cpu=psutil.cpu_percent(interval=None)
+    disk=shutil.disk_usage(DATA)
+    return {'cpu_percent':cpu,'memory_percent':vm.percent,'memory_used':human_bytes(vm.used),'memory_total':human_bytes(vm.total),
+        'disk_used':human_bytes(disk.used),'disk_total':human_bytes(disk.total),'active_clients':total,
+        'running_channels':sum(1 for c in channels if process_alive(c['id'])),'total_channels':len(channels),**net}
 
 @app.post('/api/logo')
 async def upload_logo(file: UploadFile=File(...),x_admin_token: Optional[str]=Header(default=None)):
@@ -129,15 +266,36 @@ async def upload_logo(file: UploadFile=File(...),x_admin_token: Optional[str]=He
     return {'ok':True,'message':'تم رفع الشعار'}
 
 @app.post('/api/channels')
-async def create_channel(name: str=Form(...),source: str=Form(...),hls_time: int=Form(4),hls_list_size: int=Form(8),user_agent: str=Form(''),referer: str=Form(''),origin: str=Form(''),custom_headers: str=Form(''),x_admin_token: Optional[str]=Header(default=None)):
+async def create_channel(name: str=Form(...),source: str=Form(...),rtmp_destination: str=Form(''),qualities: str=Form('720p'),hls_time: int=Form(4),hls_list_size: int=Form(8),user_agent: str=Form(''),referer: str=Form(''),origin: str=Form(''),custom_headers: str=Form(''),x_admin_token: Optional[str]=Header(default=None)):
     authorize(x_admin_token); name=name.strip()
     if not name or len(name)>80: raise HTTPException(400,'اسم القناة مطلوب وبحد أقصى 80 حرفاً')
     source=safe_url(source); build_headers(user_agent,referer,origin,custom_headers)
+    if rtmp_destination.strip(): rtmp_destination=safe_url(rtmp_destination,'وجهة RTMP',('rtmp://','rtmps://'))
     channels=load_channels()
     if len(channels)>=int(os.getenv('MAX_CHANNELS','12')): raise HTTPException(400,'وصلت للحد الأقصى للقنوات')
-    c={'id':uuid.uuid4().hex[:10],'name':name,'source':source,'hls_time':max(2,min(10,hls_time)),'hls_list_size':max(3,min(30,hls_list_size)),'user_agent':user_agent,'referer':referer,'origin':origin,'custom_headers':custom_headers}
+    c={'id':uuid.uuid4().hex[:10],'name':name,'source':source,'rtmp_destination':rtmp_destination.strip(),
+       'hls_time':max(2,min(10,hls_time)),'hls_list_size':max(3,min(30,hls_list_size)),'qualities':normalize_qualities(qualities),
+       'user_agent':user_agent,'referer':referer,'origin':origin,'custom_headers':custom_headers}
     channels.append(c); save_channels(channels)
     return {'ok':True,'channel':{'id':c['id'],'name':c['name'],'hls_url':f"/hls/{c['id']}/index.m3u8"}}
+
+@app.patch('/api/channels/{cid}')
+async def update_channel(cid: str,name: str=Form(...),source: str=Form(...),rtmp_destination: str=Form(''),qualities: str=Form('720p'),hls_time: int=Form(4),hls_list_size: int=Form(8),user_agent: str=Form(''),referer: str=Form(''),origin: str=Form(''),custom_headers: str=Form(''),x_admin_token: Optional[str]=Header(default=None)):
+    authorize(x_admin_token)
+    name=name.strip()
+    if not name or len(name)>80: raise HTTPException(400,'اسم القناة مطلوب وبحد أقصى 80 حرفاً')
+    source=safe_url(source); build_headers(user_agent,referer,origin,custom_headers)
+    if rtmp_destination.strip(): rtmp_destination=safe_url(rtmp_destination,'وجهة RTMP',('rtmp://','rtmps://'))
+    channels=load_channels(); c=next((x for x in channels if x['id']==cid),None)
+    if not c: raise HTTPException(404,'القناة غير موجودة')
+    was=process_alive(cid)
+    c.update({'name':name,'source':source,'rtmp_destination':rtmp_destination.strip(),
+        'qualities':normalize_qualities(qualities),'hls_time':max(2,min(10,hls_time)),
+        'hls_list_size':max(3,min(30,hls_list_size)),'user_agent':user_agent,'referer':referer,
+        'origin':origin,'custom_headers':custom_headers})
+    save_channels(channels)
+    if was: await start_process(c)
+    return {'ok':True,'restarted':was,'message':'تم تحديث القناة وإعادة تشغيلها' if was else 'تم حفظ تعديلات القناة'}
 
 @app.post('/api/channels/{cid}/start')
 async def start_channel(cid: str,x_admin_token: Optional[str]=Header(default=None)):
@@ -149,17 +307,19 @@ async def stop_channel(cid: str,x_admin_token: Optional[str]=Header(default=None
     authorize(x_admin_token); get_channel(cid); await stop_process(cid); return {'ok':True}
 
 @app.patch('/api/channels/{cid}/source')
-async def change_source(cid: str,source: str=Form(...),user_agent: str=Form(''),referer: str=Form(''),origin: str=Form(''),custom_headers: str=Form(''),x_admin_token: Optional[str]=Header(default=None)):
+async def change_source(cid: str,source: str=Form(...),user_agent: str=Form(''),referer: str=Form(''),origin: str=Form(''),custom_headers: str=Form(''),rtmp_destination: str=Form(''),x_admin_token: Optional[str]=Header(default=None)):
     authorize(x_admin_token); source=safe_url(source); build_headers(user_agent,referer,origin,custom_headers)
+    if rtmp_destination.strip(): rtmp_destination=safe_url(rtmp_destination,'وجهة RTMP',('rtmp://','rtmps://'))
     channels=load_channels(); c=next((x for x in channels if x['id']==cid),None)
     if not c: raise HTTPException(404,'القناة غير موجودة')
-    was=process_alive(cid); c.update({'source':source,'user_agent':user_agent,'referer':referer,'origin':origin,'custom_headers':custom_headers}); save_channels(channels)
+    was=process_alive(cid); c.update({'source':source,'rtmp_destination':rtmp_destination.strip() if rtmp_destination else c.get('rtmp_destination',''),'user_agent':user_agent,'referer':referer,'origin':origin,'custom_headers':custom_headers}); save_channels(channels)
     if was: await start_process(c)
-    return {'ok':True,'restarted':was,'message':'تم تحديث المصدر؛ قد يحدث انقطاع قصير أثناء إعادة الاتصال'}
+    return {'ok':True,'restarted':was,'message':'تم تحديث المصدر والوجهة؛ قد يحدث انقطاع قصير أثناء إعادة الاتصال'}
 
 @app.delete('/api/channels/{cid}')
 async def delete_channel(cid: str,x_admin_token: Optional[str]=Header(default=None)):
-    authorize(x_admin_token); await stop_process(cid); save_channels([c for c in load_channels() if c['id']!=cid]); shutil.rmtree(HLS/cid,ignore_errors=True); return {'ok':True}
+    authorize(x_admin_token); await stop_process(cid); viewers.pop(cid,None)
+    save_channels([c for c in load_channels() if c['id']!=cid]); shutil.rmtree(HLS/cid,ignore_errors=True); return {'ok':True}
 
 @app.get('/api/channels/{cid}/logs')
 def channel_logs(cid: str,x_admin_token: Optional[str]=Header(default=None)):
@@ -168,7 +328,6 @@ def channel_logs(cid: str,x_admin_token: Optional[str]=Header(default=None)):
 
 @app.on_event('startup')
 async def resume_channels():
-    # Recreate processes after Railway restarts; only channels with saved definitions.
     for c in load_channels():
         try: await start_process(c)
         except Exception: pass
