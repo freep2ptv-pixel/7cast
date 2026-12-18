@@ -1,4 +1,4 @@
-import os, json, uuid, asyncio, signal, shutil, time, re
+import os, json, uuid, asyncio, signal, shutil, time, re, urllib.request, urllib.parse, socket, ipaddress
 from pathlib import Path
 from typing import Optional
 from collections import defaultdict
@@ -116,62 +116,150 @@ def normalize_qualities(value):
         selected = ['720p']
     return selected
 
-def build_ffmpeg(c):
+
+ENCODING_PRESETS = {'ultrafast', 'superfast', 'veryfast', 'faster'}
+QUALITY_PROFILES = {'economy': 0.70, 'balanced': 1.0, 'quality': 1.25}
+LOGO_POSITIONS = {'top-left', 'top-right', 'bottom-left', 'bottom-right', 'center', 'full'}
+
+def clamp_int(value, low, high, default):
+    try: return max(low, min(high, int(value)))
+    except (TypeError, ValueError): return default
+
+def clamp_float(value, low, high, default):
+    try: return max(low, min(high, float(value)))
+    except (TypeError, ValueError): return default
+
+
+def valid_image_bytes(data):
+    return (data.startswith(b'\x89PNG\r\n\x1a\n') or data.startswith(b'\xff\xd8\xff') or
+            (len(data) >= 12 and data[:4] == b'RIFF' and data[8:12] == b'WEBP'))
+
+def fetch_remote_logo(url, destination):
+    """Download an administrator-supplied HTTP(S) image with strict size and host checks."""
+    url = (url or '').strip()
+    if not url:
+        return None
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username or parsed.password:
+        raise HTTPException(400, 'رابط الشعار يجب أن يكون HTTP أو HTTPS صالحاً')
+    try:
+        addresses = socket.getaddrinfo(parsed.hostname, parsed.port or (443 if parsed.scheme == 'https' else 80))
+        for item in addresses:
+            ip = ipaddress.ip_address(item[4][0])
+            if not ip.is_global:
+                raise HTTPException(400, 'رابط الشعار لا يمكن أن يشير إلى عنوان داخلي أو محلي')
+        req = urllib.request.Request(url, headers={'User-Agent': '7CAST/1.0'})
+        with urllib.request.urlopen(req, timeout=12) as response:
+            final = urllib.parse.urlparse(response.geturl())
+            if final.scheme not in ('http', 'https'):
+                raise HTTPException(400, 'وجهة رابط الشعار غير مدعومة')
+            content_type = response.headers.get('Content-Type', '').split(';')[0].lower()
+            if content_type and content_type not in ('image/png', 'image/jpeg', 'image/webp', 'application/octet-stream'):
+                raise HTTPException(400, 'صيغة الشعار يجب أن تكون PNG أو JPG أو WEBP')
+            data = response.read(5 * 1024 * 1024 + 1)
+            if len(data) > 5 * 1024 * 1024:
+                raise HTTPException(413, 'حجم الشعار يجب ألا يتجاوز 5MB')
+            if not data:
+                raise HTTPException(400, 'ملف الشعار فارغ')
+            if not valid_image_bytes(data):
+                raise HTTPException(400, 'الملف ليس صورة PNG أو JPG أو WEBP صالحة')
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(data)
+        return destination
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(400, f'تعذر تحميل الشعار من الرابط: {exc}')
+
+def channel_logo_path(c):
+    # Per-channel remote logo takes priority; otherwise use the uploaded global logo.
+    cid = c['id']
+    remote = (c.get('logo_url') or '').strip()
+    if remote:
+        ext = Path(urllib.parse.urlparse(remote).path).suffix.lower()
+        if ext not in ('.png', '.webp', '.jpg', '.jpeg'):
+            ext = '.img'
+        return LOGOS / f'{cid}{ext}'
+    logos = sorted(LOGOS.glob('watermark.*'))
+    return logos[0] if logos else None
+
+def build_ffmpeg(c, logo_path=None):
     source=c['source']
     headers=build_headers(c.get('user_agent',''),c.get('referer',''),c.get('origin',''),c.get('custom_headers',''))
     if headers and not source.lower().startswith(('http://','https://')):
         raise HTTPException(400,'Headers تعمل مع مصادر HTTP(S) فقط')
-    logos=list(LOGOS.glob('watermark.*'))
-    if not logos: raise HTTPException(400,'ارفع صورة الشعار أولاً')
-    logo=logos[0]
     outdir=HLS/c['id']; outdir.mkdir(parents=True,exist_ok=True)
     qualities=normalize_qualities(c.get('qualities', ['720p']))
-    for q in qualities:
-        (outdir/q).mkdir(parents=True,exist_ok=True)
-    hls_time=max(2,min(10,int(c.get('hls_time',4))))
-    hls_size=max(3,min(30,int(c.get('hls_list_size',8))))
-
-    # Watermark fills the entire source frame. The same processed frame is then
-    # split into the requested ABR renditions, preserving aspect ratio per rendition.
-    graph=(
-        '[1:v][0:v]scale2ref=w=main_w:h=main_h[wm0][base];'
-        '[wm0]format=rgba,colorchannelmixer=aa=1[wm];'
-        '[base][wm]overlay=x=(W-w)/2:y=(H-h)/2:shortest=1:format=auto[vbase];'
-    )
-    graph += f"[vbase]split={len(qualities)}" + ''.join(f'[v{i}in]' for i in range(len(qualities))) + ';'
+    for q in qualities: (outdir/q).mkdir(parents=True,exist_ok=True)
+    hls_time=clamp_int(c.get('hls_time',4),2,10,4)
+    hls_size=clamp_int(c.get('hls_list_size',8),3,30,8)
+    preset = c.get('encoding_preset', 'ultrafast')
+    if preset not in ENCODING_PRESETS: preset = 'ultrafast'
+    threads = clamp_int(c.get('threads', 0), 0, 16, 0)
+    profile_scale = QUALITY_PROFILES.get(c.get('quality_profile', 'balanced'), 1.0)
+    fps = clamp_int(c.get('fps', 25), 15, 50, 25)
+    logo_position = c.get('logo_position', 'bottom-right')
+    if logo_position not in LOGO_POSITIONS: logo_position = 'bottom-right'
+    logo_width = clamp_int(c.get('logo_width', 18), 5, 100, 18)
+    logo_opacity = clamp_float(c.get('logo_opacity', 1), 0.1, 1, 1)
+    graph_parts=[]
+    if logo_path and Path(logo_path).exists():
+        if logo_position == 'full':
+            graph_parts.append('[1:v][0:v]scale2ref=w=main_w:h=main_h[wm0][base]')
+        else:
+            graph_parts.append(f'[1:v][0:v]scale2ref=w=main_w*{logo_width}/100:h=ow/mdar[wm0][base]')
+        graph_parts.append(f'[wm0]format=rgba,colorchannelmixer=aa={logo_opacity:.3f}[wm]')
+        if logo_position == 'top-left': x,y='24','24'
+        elif logo_position == 'top-right': x,y='W-w-24','24'
+        elif logo_position == 'bottom-left': x,y='24','H-h-24'
+        elif logo_position == 'center': x,y='(W-w)/2','(H-h)/2'
+        elif logo_position == 'full': x,y='(W-w)/2','(H-h)/2'
+        else: x,y='W-w-24','H-h-24'
+        graph_parts.append(f'[base][wm]overlay=x={x}:y={y}:shortest=1:format=auto[vbase]')
+        base_label='vbase'
+    else:
+        graph_parts.append('[0:v]null[vbase]')
+        base_label='vbase'
+    graph_parts.append(f'[{base_label}]fps={fps},split={len(qualities)}' + ''.join(f'[v{i}in]' for i in range(len(qualities))))
     for i,q in enumerate(qualities):
         w,h,_,_=QUALITY_PRESETS[q]
-        graph += f'[v{i}in]scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1[v{i}];'
-    graph=graph.rstrip(';')
+        graph_parts.append(f'[v{i}in]scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1[v{i}]')
+    graph=';'.join(graph_parts)
 
     cmd=['ffmpeg','-hide_banner','-loglevel','warning','-nostdin','-y']
     if headers: cmd += ['-headers',headers]
     if c.get('user_agent','').strip(): cmd += ['-user_agent',c['user_agent'].strip()]
     if c.get('referer','').strip(): cmd += ['-referer',c['referer'].strip()]
     if source.lower().startswith(('rtsp://','rtsps://')): cmd += ['-rtsp_transport','tcp']
-    cmd += ['-i',source,'-loop','1','-i',str(logo),'-filter_complex',graph]
+    cmd += ['-i',source]
+    if logo_path and Path(logo_path).exists():
+        cmd += ['-loop','1','-framerate',str(fps),'-i',str(logo_path)]
+    cmd += ['-filter_complex',graph]
     var_entries=[]
     for i,q in enumerate(qualities):
         cmd += ['-map',f'[v{i}]','-map','0:a:0?']
         var_entries.append(f'v:{i},a:{i},name:{q}')
-    cmd += ['-c:v','libx264','-preset','ultrafast','-tune','zerolatency','-pix_fmt','yuv420p',
-            '-g','50','-keyint_min','50','-sc_threshold','0','-c:a','aac','-ar','44100']
+    gop = fps * 2
+    cmd += ['-c:v','libx264','-preset',preset,'-tune','zerolatency','-pix_fmt','yuv420p',
+            '-r',str(fps),'-g',str(gop),'-keyint_min',str(gop),'-sc_threshold','0',
+            '-threads',str(threads),'-c:a','aac','-ar','44100']
     for i,q in enumerate(qualities):
         _,_,vb,ab=QUALITY_PRESETS[q]
-        cmd += [f'-b:v:{i}',vb,f'-maxrate:v:{i}',vb,f'-bufsize:v:{i}',str(int(vb[:-1])*2)+'k',f'-b:a:{i}',ab]
+        base_k = int(vb[:-1]) * (1000 if vb.endswith('k') else 1000000)
+        adjusted = max(250, int(base_k * profile_scale / 1000))
+        adjusted_vb = f'{adjusted}k'
+        cmd += [f'-b:v:{i}',adjusted_vb,f'-maxrate:v:{i}',adjusted_vb,f'-bufsize:v:{i}',str(adjusted*2)+'k',f'-b:a:{i}',ab]
 
     rtmp=c.get('rtmp_destination','').strip()
-    escaped_var_entries = ' '.join(x.replace(':', chr(92) * 2 + ':') for x in var_entries)
     hls_slave=(
         f"[f=hls:hls_time={hls_time}:hls_list_size={hls_size}:"
         f"hls_flags=delete_segments+append_list+independent_segments+omit_endlist:"
-        f"master_pl_name=index.m3u8:var_stream_map={escaped_var_entries}:"
+        f"master_pl_name=index.m3u8:var_stream_map={' '.join(var_entries).replace(':', chr(92)+':')}:"
         f"hls_segment_filename={outdir}/%v/seg_%06d.ts]"
         f"{outdir}/%v/index.m3u8"
     )
     if rtmp:
         rtmp=safe_url(rtmp,'وجهة RTMP',('rtmp://','rtmps://'))
-        # Tee keeps one encode pipeline and fans it out to adaptive HLS and optional RTMP(S).
         cmd += ['-f','tee',hls_slave+f"|[f=flv:onfail=ignore:select='v\\:0,a\\:0']{rtmp}"]
     else:
         cmd += ['-f','hls','-hls_time',str(hls_time),'-hls_list_size',str(hls_size),
@@ -187,9 +275,9 @@ def write_master_playlist(c):
     lines = ['#EXTM3U', '#EXT-X-VERSION:6']
     for q in qualities:
         w, h, video_rate, audio_rate = QUALITY_PRESETS[q]
-        video_bps = int(video_rate[:-1]) * (1_000_000 if video_rate.endswith('m') else 1_000)
+        video_bps = int(video_rate[:-1]) * (1_000_000 if video_rate.endswith('m') else 1_000) * QUALITY_PROFILES.get(c.get('quality_profile','balanced'),1.0)
         audio_bps = int(audio_rate[:-1]) * (1_000_000 if audio_rate.endswith('m') else 1_000)
-        bandwidth = video_bps + audio_bps
+        bandwidth = int(video_bps + audio_bps)
         lines.extend([
             f'#EXT-X-STREAM-INF:BANDWIDTH={bandwidth},AVERAGE-BANDWIDTH={bandwidth},RESOLUTION={w}x{h}',
             f'{q}/index.m3u8'
@@ -203,7 +291,13 @@ async def start_process(c):
     outdir=HLS/cid; outdir.mkdir(parents=True,exist_ok=True)
     for f in outdir.rglob('*'):
         if f.is_file(): f.unlink(missing_ok=True)
-    cmd=build_ffmpeg(c)
+    logo_path = channel_logo_path(c)
+    if (c.get('logo_url') or '').strip():
+        ext = Path(urllib.parse.urlparse(c['logo_url']).path).suffix.lower()
+        if ext not in ('.png', '.webp', '.jpg', '.jpeg'): ext = '.img'
+        logo_path = LOGOS / f'{cid}{ext}'
+        await asyncio.to_thread(fetch_remote_logo, c['logo_url'], logo_path)
+    cmd=build_ffmpeg(c, logo_path)
     log=open(LOGS/f'{cid}.log','ab',buffering=0)
     try:
         proc=await asyncio.create_subprocess_exec(*cmd,stdout=asyncio.subprocess.DEVNULL,stderr=log,start_new_session=True)
@@ -262,6 +356,8 @@ def list_channels(x_admin_token: Optional[str]=Header(default=None)):
             'running':process_alive(c['id']),'hls_url':f"/hls/{c['id']}/index.m3u8",'playlist_ready':(HLS/c['id']/'index.m3u8').exists(),
             'qualities':normalize_qualities(c.get('qualities',['720p'])),'hls_time':c.get('hls_time',4),'hls_list_size':c.get('hls_list_size',8),
             'user_agent':c.get('user_agent',''),'referer':c.get('referer',''),'origin':c.get('origin',''),'custom_headers':c.get('custom_headers',''),
+            'logo_url':c.get('logo_url',''),'logo_position':c.get('logo_position','bottom-right'),'logo_width':c.get('logo_width',18),'logo_opacity':c.get('logo_opacity',1),
+            'encoding_preset':c.get('encoding_preset','ultrafast'),'quality_profile':c.get('quality_profile','balanced'),'threads':c.get('threads',0),'fps':c.get('fps',25),
             'active_clients':len(active),**process_stats(c['id'])})
     return result
 
@@ -283,30 +379,41 @@ async def upload_logo(file: UploadFile=File(...),x_admin_token: Optional[str]=He
     if ext not in ('.png','.webp','.jpg','.jpeg'): raise HTTPException(400,'ارفع PNG أو WEBP أو JPG')
     data=await file.read()
     if len(data)>5*1024*1024: raise HTTPException(413,'حجم الشعار يجب ألا يتجاوز 5MB')
+    if not valid_image_bytes(data): raise HTTPException(400,'ملف الشعار غير صالح؛ استخدم PNG أو JPG أو WEBP')
     for old in LOGOS.glob('watermark.*'): old.unlink(missing_ok=True)
     (LOGOS/f'watermark{ext}').write_bytes(data)
     return {'ok':True,'message':'تم رفع الشعار'}
 
 @app.post('/api/channels')
-async def create_channel(name: str=Form(...),source: str=Form(...),rtmp_destination: str=Form(''),qualities: str=Form('720p'),hls_time: int=Form(4),hls_list_size: int=Form(8),user_agent: str=Form(''),referer: str=Form(''),origin: str=Form(''),custom_headers: str=Form(''),x_admin_token: Optional[str]=Header(default=None)):
+async def create_channel(name: str=Form(...),source: str=Form(...),rtmp_destination: str=Form(''),qualities: str=Form('720p'),hls_time: int=Form(4),hls_list_size: int=Form(8),user_agent: str=Form(''),referer: str=Form(''),origin: str=Form(''),custom_headers: str=Form(''),logo_url: str=Form(''),logo_position: str=Form('bottom-right'),logo_width: int=Form(18),logo_opacity: float=Form(1.0),encoding_preset: str=Form('ultrafast'),threads: int=Form(0),fps: int=Form(25),quality_profile: str=Form('balanced'),x_admin_token: Optional[str]=Header(default=None)):
     authorize(x_admin_token); name=name.strip()
     if not name or len(name)>80: raise HTTPException(400,'اسم القناة مطلوب وبحد أقصى 80 حرفاً')
     source=safe_url(source); build_headers(user_agent,referer,origin,custom_headers)
+    if logo_url.strip() and not logo_url.strip().lower().startswith(('http://','https://')): raise HTTPException(400,'رابط الشعار يجب أن يبدأ بـ http:// أو https://')
+    if logo_position not in LOGO_POSITIONS: raise HTTPException(400,'موضع الشعار غير صالح')
+    if encoding_preset not in ENCODING_PRESETS: raise HTTPException(400,'إعداد الترميز غير صالح')
+    if quality_profile not in QUALITY_PROFILES: raise HTTPException(400,'ملف معدل البت غير صالح')
     if rtmp_destination.strip(): rtmp_destination=safe_url(rtmp_destination,'وجهة RTMP',('rtmp://','rtmps://'))
     channels=load_channels()
     if len(channels)>=int(os.getenv('MAX_CHANNELS','12')): raise HTTPException(400,'وصلت للحد الأقصى للقنوات')
     c={'id':uuid.uuid4().hex[:10],'name':name,'source':source,'rtmp_destination':rtmp_destination.strip(),
        'hls_time':max(2,min(10,hls_time)),'hls_list_size':max(3,min(30,hls_list_size)),'qualities':normalize_qualities(qualities),
-       'user_agent':user_agent,'referer':referer,'origin':origin,'custom_headers':custom_headers}
+       'user_agent':user_agent,'referer':referer,'origin':origin,'custom_headers':custom_headers,
+       'logo_url':logo_url.strip(),'logo_position':logo_position,'logo_width':clamp_int(logo_width,5,100,18),'logo_opacity':clamp_float(logo_opacity,.1,1,1),
+       'encoding_preset':encoding_preset,'quality_profile':quality_profile,'threads':clamp_int(threads,0,16,0),'fps':clamp_int(fps,15,50,25)}
     channels.append(c); save_channels(channels)
     return {'ok':True,'channel':{'id':c['id'],'name':c['name'],'hls_url':f"/hls/{c['id']}/index.m3u8"}}
 
 @app.patch('/api/channels/{cid}')
-async def update_channel(cid: str,name: str=Form(...),source: str=Form(...),rtmp_destination: str=Form(''),qualities: str=Form('720p'),hls_time: int=Form(4),hls_list_size: int=Form(8),user_agent: str=Form(''),referer: str=Form(''),origin: str=Form(''),custom_headers: str=Form(''),x_admin_token: Optional[str]=Header(default=None)):
+async def update_channel(cid: str,name: str=Form(...),source: str=Form(...),rtmp_destination: str=Form(''),qualities: str=Form('720p'),hls_time: int=Form(4),hls_list_size: int=Form(8),user_agent: str=Form(''),referer: str=Form(''),origin: str=Form(''),custom_headers: str=Form(''),logo_url: str=Form(''),logo_position: str=Form('bottom-right'),logo_width: int=Form(18),logo_opacity: float=Form(1.0),encoding_preset: str=Form('ultrafast'),threads: int=Form(0),fps: int=Form(25),quality_profile: str=Form('balanced'),x_admin_token: Optional[str]=Header(default=None)):
     authorize(x_admin_token)
     name=name.strip()
     if not name or len(name)>80: raise HTTPException(400,'اسم القناة مطلوب وبحد أقصى 80 حرفاً')
     source=safe_url(source); build_headers(user_agent,referer,origin,custom_headers)
+    if logo_url.strip() and not logo_url.strip().lower().startswith(('http://','https://')): raise HTTPException(400,'رابط الشعار يجب أن يبدأ بـ http:// أو https://')
+    if logo_position not in LOGO_POSITIONS: raise HTTPException(400,'موضع الشعار غير صالح')
+    if encoding_preset not in ENCODING_PRESETS: raise HTTPException(400,'إعداد الترميز غير صالح')
+    if quality_profile not in QUALITY_PROFILES: raise HTTPException(400,'ملف معدل البت غير صالح')
     if rtmp_destination.strip(): rtmp_destination=safe_url(rtmp_destination,'وجهة RTMP',('rtmp://','rtmps://'))
     channels=load_channels(); c=next((x for x in channels if x['id']==cid),None)
     if not c: raise HTTPException(404,'القناة غير موجودة')
@@ -314,7 +421,9 @@ async def update_channel(cid: str,name: str=Form(...),source: str=Form(...),rtmp
     c.update({'name':name,'source':source,'rtmp_destination':rtmp_destination.strip(),
         'qualities':normalize_qualities(qualities),'hls_time':max(2,min(10,hls_time)),
         'hls_list_size':max(3,min(30,hls_list_size)),'user_agent':user_agent,'referer':referer,
-        'origin':origin,'custom_headers':custom_headers})
+        'origin':origin,'custom_headers':custom_headers,'logo_url':logo_url.strip(),'logo_position':logo_position,
+        'logo_width':clamp_int(logo_width,5,100,18),'logo_opacity':clamp_float(logo_opacity,.1,1,1),
+        'encoding_preset':encoding_preset,'quality_profile':quality_profile,'threads':clamp_int(threads,0,16,0),'fps':clamp_int(fps,15,50,25)})
     save_channels(channels)
     if was: await start_process(c)
     return {'ok':True,'restarted':was,'message':'تم تحديث القناة وإعادة تشغيلها' if was else 'تم حفظ تعديلات القناة'}
@@ -341,6 +450,7 @@ async def change_source(cid: str,source: str=Form(...),user_agent: str=Form(''),
 @app.delete('/api/channels/{cid}')
 async def delete_channel(cid: str,x_admin_token: Optional[str]=Header(default=None)):
     authorize(x_admin_token); await stop_process(cid); viewers.pop(cid,None)
+    for logo in LOGOS.glob(f'{cid}.*'): logo.unlink(missing_ok=True)
     save_channels([c for c in load_channels() if c['id']!=cid]); shutil.rmtree(HLS/cid,ignore_errors=True); return {'ok':True}
 
 @app.get('/api/channels/{cid}/logs')
@@ -352,7 +462,7 @@ def channel_logs(cid: str,x_admin_token: Optional[str]=Header(default=None)):
 async def resume_channels():
     for c in load_channels():
         try:
-            if c.get('id') and c.get('source') and list(LOGOS.glob('watermark.*')):
+            if c.get('id') and c.get('source'):
                 await start_process(c)
         except Exception:
             # Keep the web panel available even if one stream cannot be restored.
