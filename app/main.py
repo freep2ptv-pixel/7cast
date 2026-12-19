@@ -21,6 +21,13 @@ app.mount('/hls', StaticFiles(directory=str(HLS), check_dir=False), name='hls')
 # Fixed administrator password requested by the operator.
 ADMIN_TOKEN = '11q2rrt4'
 processes = {}
+desired_channels = set()
+restart_locks = defaultdict(asyncio.Lock)
+watchdog_task = None
+restart_failures = defaultdict(int)
+restart_after = defaultdict(float)
+observed_exits = {}
+process_started_at = {}
 # Active HLS client IPs, refreshed by playlist/segment requests.
 viewers = defaultdict(dict)
 VIEWER_TTL = int(os.getenv('VIEWER_TTL', '45'))
@@ -45,7 +52,18 @@ def authorize(token: Optional[str]):
 def load_channels():
     try:
         data = json.loads(DB_FILE.read_text(encoding='utf-8'))
-        return data if isinstance(data, list) else []
+        if not isinstance(data, list):
+            return []
+        # Upgrade older low-buffer settings once so existing channels benefit too.
+        changed=False
+        for channel in data:
+            if int(channel.get('hls_time',6)) < 6:
+                channel['hls_time']=6; changed=True
+            if int(channel.get('hls_list_size',12)) < 12:
+                channel['hls_list_size']=12; changed=True
+        if changed:
+            save_channels(data)
+        return data
     except Exception:
         return []
 
@@ -88,16 +106,29 @@ def process_alive(cid):
     p=processes.get(cid)
     return p is not None and p.returncode is None
 
-async def stop_process(cid):
+async def stop_process(cid, forget=True, cleanup_hls=False):
+    if forget:
+        desired_channels.discard(cid)
+        restart_after[cid] = float('inf')
     p=processes.get(cid)
     if p and p.returncode is None:
         try:
             os.killpg(p.pid, signal.SIGTERM)
-            await asyncio.wait_for(p.wait(), timeout=7)
-        except Exception:
+            await asyncio.wait_for(p.wait(), timeout=8)
+        except asyncio.TimeoutError:
             try: os.killpg(p.pid, signal.SIGKILL)
             except ProcessLookupError: pass
+            try: await asyncio.wait_for(p.wait(), timeout=3)
+            except asyncio.TimeoutError: pass
+        except ProcessLookupError:
+            try: await p.wait()
+            except Exception: pass
     processes.pop(cid, None)
+    process_started_at.pop(cid, None)
+    if cleanup_hls:
+        # Delete the channel's complete HLS tree only after FFmpeg has exited.
+        shutil.rmtree(HLS / cid, ignore_errors=True)
+        (WATERMARK_TEXTS / f'{cid}.txt').unlink(missing_ok=True)
 
 QUALITY_PRESETS = {
     '144p': (256, 144, '180k', '48k'),
@@ -136,7 +167,7 @@ def clamp_float(value, low, high, default):
     except (TypeError, ValueError): return default
 
 
-def build_ffmpeg(c):
+def build_ffmpeg(c, encoder_threads=None):
     source=c['source']
     headers=build_headers(c.get('user_agent',''),c.get('referer',''),c.get('origin',''),c.get('custom_headers',''))
     if headers and not source.lower().startswith(('http://','https://')):
@@ -144,11 +175,14 @@ def build_ffmpeg(c):
     outdir=HLS/c['id']; outdir.mkdir(parents=True,exist_ok=True)
     qualities=normalize_qualities(c.get('qualities', ['720p']))
     for q in qualities: (outdir/q).mkdir(parents=True,exist_ok=True)
-    hls_time=clamp_int(c.get('hls_time',4),2,10,4)
-    hls_size=clamp_int(c.get('hls_list_size',8),3,30,8)
+    hls_time=clamp_int(c.get('hls_time',6),6,10,6)
+    hls_size=clamp_int(c.get('hls_list_size',12),12,30,12)
     preset = c.get('encoding_preset', 'ultrafast')
     if preset not in ENCODING_PRESETS: preset = 'ultrafast'
-    threads = clamp_int(c.get('threads', 0), 0, 16, 0)
+    requested_threads = clamp_int(c.get('threads', 0), 0, 4, 0)
+    if encoder_threads is None:
+        cpu_count = os.cpu_count() or 2
+        encoder_threads = max(1, min(4, requested_threads or max(1, cpu_count // max(1, len(qualities)))))
     profile_scale = QUALITY_PROFILES.get(c.get('quality_profile', 'balanced'), 1.0)
     fps = clamp_int(c.get('fps', 25), 15, 50, 25)
 
@@ -200,12 +234,20 @@ def build_ffmpeg(c):
         graph_parts.append(f'[v{i}in]scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1[v{i}]')
     graph=';'.join(graph_parts)
 
-    cmd=['ffmpeg','-hide_banner','-loglevel','warning','-nostdin','-y']
+    cmd=['ffmpeg','-hide_banner','-loglevel','warning','-nostdin','-y',
+         '-fflags','+genpts+discardcorrupt','-thread_queue_size','1024']
+    if source.lower().startswith(('http://','https://')):
+        # Retry transient HTTP/HLS connection failures instead of exiting immediately.
+        cmd += ['-reconnect','1','-reconnect_streamed','1','-reconnect_at_eof','1',
+                '-reconnect_on_network_error','1','-reconnect_delay_max','10',
+                '-rw_timeout','20000000']
+    elif source.lower().startswith(('rtmp://','rtmps://')):
+        cmd += ['-rw_timeout','20000000']
     if headers: cmd += ['-headers',headers]
     if c.get('user_agent','').strip(): cmd += ['-user_agent',c['user_agent'].strip()]
     if c.get('referer','').strip(): cmd += ['-referer',c['referer'].strip()]
-    if source.lower().startswith(('rtsp://','rtsps://')): cmd += ['-rtsp_transport','tcp']
-    cmd += ['-i',source,'-filter_complex',graph]
+    if source.lower().startswith(('rtsp://','rtsps://')): cmd += ['-rtsp_transport','tcp','-rw_timeout','20000000']
+    cmd += ['-i',source,'-filter_complex_threads','1','-filter_complex',graph]
     var_entries=[]
     for i,q in enumerate(qualities):
         cmd += ['-map',f'[v{i}]','-map','0:a:0?']
@@ -213,28 +255,31 @@ def build_ffmpeg(c):
     gop = fps * 2
     cmd += ['-c:v','libx264','-preset',preset,'-tune','zerolatency','-pix_fmt','yuv420p',
             '-r',str(fps),'-g',str(gop),'-keyint_min',str(gop),'-sc_threshold','0',
-            '-threads',str(threads),'-c:a','aac','-ar','44100']
+            '-c:a','aac','-ar','44100']
     for i,q in enumerate(qualities):
         _,_,vb,ab=QUALITY_PRESETS[q]
         base_k = int(vb[:-1]) * (1000 if vb.endswith('k') else 1000000)
         adjusted = max(250, int(base_k * profile_scale / 1000))
         adjusted_vb = f'{adjusted}k'
-        cmd += [f'-b:v:{i}',adjusted_vb,f'-maxrate:v:{i}',adjusted_vb,f'-bufsize:v:{i}',str(adjusted*2)+'k',f'-b:a:{i}',ab]
+        cmd += [f'-threads:v:{i}',str(encoder_threads),f'-b:v:{i}',adjusted_vb,f'-maxrate:v:{i}',adjusted_vb,f'-bufsize:v:{i}',str(adjusted*2)+'k',f'-b:a:{i}',ab]
 
     rtmp=c.get('rtmp_destination','').strip()
     hls_slave=(
-        f"[f=hls:hls_time={hls_time}:hls_list_size={hls_size}:"
-        f"hls_flags=delete_segments+append_list+independent_segments+omit_endlist:"
-        f"master_pl_name=index.m3u8:var_stream_map={' '.join(var_entries).replace(':', chr(92)+':')}:"
+        f"[f=hls:hls_time={hls_time}:hls_list_size={hls_size}:hls_delete_threshold=5:"
+        f"hls_flags=delete_segments+append_list+independent_segments+omit_endlist+temp_file+program_date_time:"
+        f"master_pl_name=index.m3u8:var_stream_map={' '.join(var_entries).replace(':', chr(92)*2+':')}:"
         f"hls_segment_filename={outdir}/%v/seg_%06d.ts]"
         f"{outdir}/%v/index.m3u8"
     )
     if rtmp:
         rtmp=safe_url(rtmp,'وجهة RTMP',('rtmp://','rtmps://'))
-        cmd += ['-f','tee',hls_slave+f"|[f=flv:onfail=ignore:select='v\\:0,a\\:0']{rtmp}"]
+        # Publish the highest selected rendition to RTMP, not blindly the first (often 144p).
+        best_index = max(range(len(qualities)), key=lambda i: QUALITY_PRESETS[qualities[i]][1])
+        rtmp_slave = f"[f=flv:onfail=ignore:flvflags=no_duration_filesize:select='v\\:{best_index},a\\:{best_index}']{rtmp}"
+        cmd += ['-flush_packets','1','-max_muxing_queue_size','2048','-f','tee',hls_slave+'|'+rtmp_slave]
     else:
-        cmd += ['-f','hls','-hls_time',str(hls_time),'-hls_list_size',str(hls_size),
-                '-hls_flags','delete_segments+append_list+independent_segments+omit_endlist',
+        cmd += ['-f','hls','-hls_time',str(hls_time),'-hls_list_size',str(hls_size),'-hls_delete_threshold','5',
+                '-hls_flags','delete_segments+append_list+independent_segments+omit_endlist+temp_file+program_date_time',
                 '-master_pl_name','index.m3u8','-var_stream_map',' '.join(var_entries),
                 '-hls_segment_filename',str(outdir/'%v'/'seg_%06d.ts'),str(outdir/'%v'/'index.m3u8')]
     return cmd
@@ -255,22 +300,134 @@ def write_master_playlist(c):
         ])
     (outdir / 'index.m3u8').write_text('\n'.join(lines) + '\n', encoding='utf-8')
 
-async def start_process(c):
+def container_cpu_limit():
+    # Respect Railway/container CPU quota rather than host-visible CPU count.
+    host = float(os.cpu_count() or 1)
+    try:
+        quota, period = Path('/sys/fs/cgroup/cpu.max').read_text().split()[:2]
+        if quota != 'max': host = min(host, max(0.1, int(quota) / int(period)))
+    except Exception:
+        try:
+            quota = int(Path('/sys/fs/cgroup/cpu/cpu.cfs_quota_us').read_text())
+            period = int(Path('/sys/fs/cgroup/cpu/cpu.cfs_period_us').read_text())
+            if quota > 0: host = min(host, max(0.1, quota / period))
+        except Exception: pass
+    for cpuset_file in ('/sys/fs/cgroup/cpuset.cpus.effective','/sys/fs/cgroup/cpuset/cpuset.cpus'):
+        try:
+            raw=Path(cpuset_file).read_text().strip()
+            if raw:
+                count=0
+                for part in raw.split(','):
+                    ends=part.split('-')
+                    count += int(ends[-1])-int(ends[0])+1
+                if count: host=min(host,float(count))
+                break
+        except Exception: pass
+    return max(0.1, host)
+
+
+def container_memory():
+    # Prefer cgroup memory accounting; psutil's host totals are misleading in containers.
+    vm=psutil.virtual_memory()
+    current=vm.used; limit=vm.total
+    for current_path, limit_path in (
+        ('/sys/fs/cgroup/memory.current','/sys/fs/cgroup/memory.max'),
+        ('/sys/fs/cgroup/memory/memory.usage_in_bytes','/sys/fs/cgroup/memory/memory.limit_in_bytes')):
+        try:
+            cur=int(Path(current_path).read_text().strip())
+            lim_raw=Path(limit_path).read_text().strip()
+            lim=vm.total if lim_raw == 'max' else int(lim_raw)
+            if lim > 0 and lim < (1 << 60): current,limit=cur,lim
+            break
+        except Exception: continue
+    return current,limit
+
+
+def allocated_encoder_threads(channel_id, channel):
+    qualities=len(normalize_qualities(channel.get('qualities',['720p'])))
+    active=0
+    all_channels=load_channels()
+    for cid in desired_channels:
+        if cid == channel_id or not process_alive(cid): continue
+        other=next((x for x in all_channels if x.get('id')==cid),None)
+        if other: active += len(normalize_qualities(other.get('qualities',['720p'])))
+    total=max(1,active+qualities)
+    per_encoder=max(1,min(4,int(container_cpu_limit() // total)))
+    requested=clamp_int(channel.get('threads',0),0,4,0)
+    return min(per_encoder,requested) if requested else per_encoder
+
+
+async def start_process(c, clean=True, mark_desired=True):
     if not shutil.which('ffmpeg'):
         raise HTTPException(500, 'FFmpeg غير مثبت داخل الخادم')
-    cid=c['id']; await stop_process(cid)
-    outdir=HLS/cid; outdir.mkdir(parents=True,exist_ok=True)
-    for f in outdir.rglob('*'):
-        if f.is_file(): f.unlink(missing_ok=True)
-    cmd=build_ffmpeg(c)
-    log=open(LOGS/f'{cid}.log','ab',buffering=0)
+    cid=c['id']
+    if mark_desired:
+        desired_channels.add(cid)
+        restart_failures[cid]=0
+        restart_after[cid]=0.0
+    await stop_process(cid, forget=False)
+    outdir=HLS/cid
+    outdir.mkdir(parents=True,exist_ok=True)
+    if clean:
+        for f in outdir.rglob('*'):
+            if f.is_file(): f.unlink(missing_ok=True)
+    cmd=build_ffmpeg(c, encoder_threads=allocated_encoder_threads(cid,c))
+    log_path=LOGS/f'{cid}.log'
     try:
-        proc=await asyncio.create_subprocess_exec(*cmd,stdout=asyncio.subprocess.DEVNULL,stderr=log,start_new_session=True)
+        if log_path.exists() and log_path.stat().st_size > 20*1024*1024:
+            rotated=LOGS/f'{cid}.log.1'
+            rotated.unlink(missing_ok=True)
+            log_path.replace(rotated)
+        log=open(log_path,'ab',buffering=0)
+        try:
+            proc=await asyncio.create_subprocess_exec(*cmd,stdout=asyncio.subprocess.DEVNULL,
+                stderr=log,start_new_session=True)
+        finally:
+            # The child owns its inherited descriptor; do not leak one FD per restart.
+            log.close()
     except Exception as e:
-        log.close(); raise HTTPException(500,f'تعذر تشغيل FFmpeg: {e}')
+        raise HTTPException(500,f'تعذر تشغيل FFmpeg: {e}')
     processes[cid]=proc
+    process_started_at[cid]=time.monotonic()
     write_master_playlist(c)
     return proc
+
+
+async def supervise_channels():
+    """Restart channels that were intended to run but whose FFmpeg process exited."""
+    while True:
+        await asyncio.sleep(5)
+        channels={c.get('id'):c for c in load_channels() if c.get('id')}
+        for cid in list(desired_channels):
+            c=channels.get(cid)
+            if not c:
+                desired_channels.discard(cid)
+                continue
+            p=processes.get(cid)
+            if p is not None and p.returncode is None:
+                if time.monotonic()-process_started_at.get(cid, time.monotonic()) >= 60:
+                    restart_failures[cid]=0
+                continue
+            if p is not None and p.returncode is not None and observed_exits.get(cid) != p.pid:
+                observed_exits[cid]=p.pid
+                restart_failures[cid]+=1
+                delay=min(60, 2 ** min(restart_failures[cid], 6))
+                restart_after[cid]=time.monotonic()+delay
+            if time.monotonic() < restart_after.get(cid, 0):
+                continue
+            async with restart_locks[cid]:
+                p=processes.get(cid)
+                if p is not None and p.returncode is None:
+                    continue
+                if cid not in desired_channels or time.monotonic() < restart_after.get(cid, 0):
+                    continue
+                try:
+                    await start_process(c, clean=False, mark_desired=False)
+                except Exception:
+                    restart_failures[cid]+=1
+                    delay=min(60, 2 ** min(restart_failures[cid], 6))
+                    restart_after[cid]=time.monotonic()+delay
+                    continue
 
 def human_bytes(value):
     value=float(value); units=['B','KB','MB','GB','TB']
@@ -325,7 +482,7 @@ def list_channels(x_admin_token: Optional[str]=Header(default=None)):
         viewers[c['id']]=active
         result.append({'id':c['id'],'name':c['name'],'source':c['source'],'rtmp_destination':c.get('rtmp_destination',''),
             'running':process_alive(c['id']),'hls_url':f"/hls/{c['id']}/index.m3u8",'playlist_ready':(HLS/c['id']/'index.m3u8').exists(),
-            'qualities':normalize_qualities(c.get('qualities',['720p'])),'hls_time':c.get('hls_time',4),'hls_list_size':c.get('hls_list_size',8),
+            'qualities':normalize_qualities(c.get('qualities',['720p'])),'hls_time':c.get('hls_time',6),'hls_list_size':c.get('hls_list_size',12),
             'user_agent':c.get('user_agent',''),'referer':c.get('referer',''),'origin':c.get('origin',''),'custom_headers':c.get('custom_headers',''),
             'watermark_text':c.get('watermark_text',''),'watermark_position':c.get('watermark_position','bottom-right'),'watermark_size':c.get('watermark_size',6),'watermark_opacity':c.get('watermark_opacity',.72),'watermark_color':c.get('watermark_color','#FFFFFF'),'watermark_weight':c.get('watermark_weight',700),'watermark_margin':c.get('watermark_margin',3),'watermark_outline':c.get('watermark_outline',2),'watermark_outline_color':c.get('watermark_outline_color','#000000'),'watermark_shadow':c.get('watermark_shadow',True),
             'encoding_preset':c.get('encoding_preset','ultrafast'),'quality_profile':c.get('quality_profile','balanced'),'threads':c.get('threads',0),'fps':c.get('fps',25),
@@ -338,14 +495,14 @@ def stats(x_admin_token: Optional[str]=Header(default=None)):
     for c in channels:
         active={ip:ts for ip,ts in viewers[c['id']].items() if now-ts<=VIEWER_TTL}
         viewers[c['id']]=active; total+=len(active)
-    net=network_stats(); vm=psutil.virtual_memory(); cpu=psutil.cpu_percent(interval=None)
+    net=network_stats(); mem_used,mem_total=container_memory(); cpu=psutil.cpu_percent(interval=None)
     disk=shutil.disk_usage(DATA)
-    return {'cpu_percent':cpu,'memory_percent':vm.percent,'memory_used':human_bytes(vm.used),'memory_total':human_bytes(vm.total),
+    return {'cpu_percent':cpu,'cpu_limit_cores':round(container_cpu_limit(),2),'memory_percent':round(mem_used/max(1,mem_total)*100,1),'memory_used':human_bytes(mem_used),'memory_total':human_bytes(mem_total),
         'disk_used':human_bytes(disk.used),'disk_total':human_bytes(disk.total),'active_clients':total,
         'running_channels':sum(1 for c in channels if process_alive(c['id'])),'total_channels':len(channels),**net}
 
 @app.post('/api/channels')
-async def create_channel(name: str=Form(...),source: str=Form(...),rtmp_destination: str=Form(''),qualities: str=Form('720p'),hls_time: int=Form(4),hls_list_size: int=Form(8),user_agent: str=Form(''),referer: str=Form(''),origin: str=Form(''),custom_headers: str=Form(''),watermark_text: str=Form(''),watermark_position: str=Form('bottom-right'),watermark_size: float=Form(6),watermark_opacity: float=Form(.72),watermark_color: str=Form('#FFFFFF'),watermark_weight: int=Form(700),watermark_margin: float=Form(3),watermark_outline: int=Form(2),watermark_outline_color: str=Form('#000000'),watermark_shadow: bool=Form(True),encoding_preset: str=Form('ultrafast'),threads: int=Form(0),fps: int=Form(25),quality_profile: str=Form('balanced'),x_admin_token: Optional[str]=Header(default=None)):
+async def create_channel(name: str=Form(...),source: str=Form(...),rtmp_destination: str=Form(''),qualities: str=Form('720p'),hls_time: int=Form(6),hls_list_size: int=Form(12),user_agent: str=Form(''),referer: str=Form(''),origin: str=Form(''),custom_headers: str=Form(''),watermark_text: str=Form(''),watermark_position: str=Form('bottom-right'),watermark_size: float=Form(6),watermark_opacity: float=Form(.72),watermark_color: str=Form('#FFFFFF'),watermark_weight: int=Form(700),watermark_margin: float=Form(3),watermark_outline: int=Form(2),watermark_outline_color: str=Form('#000000'),watermark_shadow: bool=Form(True),encoding_preset: str=Form('ultrafast'),threads: int=Form(0),fps: int=Form(25),quality_profile: str=Form('balanced'),x_admin_token: Optional[str]=Header(default=None)):
     authorize(x_admin_token); name=name.strip()
     if not name or len(name)>80: raise HTTPException(400,'اسم القناة مطلوب وبحد أقصى 80 حرفاً')
     source=safe_url(source); build_headers(user_agent,referer,origin,custom_headers)
@@ -356,15 +513,15 @@ async def create_channel(name: str=Form(...),source: str=Form(...),rtmp_destinat
     channels=load_channels()
     if len(channels)>=int(os.getenv('MAX_CHANNELS','12')): raise HTTPException(400,'وصلت للحد الأقصى للقنوات')
     c={'id':uuid.uuid4().hex[:10],'name':name,'source':source,'rtmp_destination':rtmp_destination.strip(),
-       'hls_time':max(2,min(10,hls_time)),'hls_list_size':max(3,min(30,hls_list_size)),'qualities':normalize_qualities(qualities),
+       'hls_time':max(6,min(10,hls_time)),'hls_list_size':max(12,min(30,hls_list_size)),'qualities':normalize_qualities(qualities),
        'user_agent':user_agent,'referer':referer,'origin':origin,'custom_headers':custom_headers,
        'watermark_text':re.sub(r'[\r\n]+',' ',watermark_text).strip()[:120],'watermark_position':watermark_position,'watermark_size':clamp_float(watermark_size,2,15,6),'watermark_opacity':clamp_float(watermark_opacity,.1,1,.72),'watermark_color':watermark_color,'watermark_weight':700 if watermark_weight>=700 else 400,'watermark_margin':clamp_float(watermark_margin,0,20,3),'watermark_outline':clamp_int(watermark_outline,0,10,2),'watermark_outline_color':watermark_outline_color,'watermark_shadow':watermark_shadow,
-       'encoding_preset':encoding_preset,'quality_profile':quality_profile,'threads':clamp_int(threads,0,16,0),'fps':clamp_int(fps,15,50,25)}
+       'encoding_preset':encoding_preset,'quality_profile':quality_profile,'threads':clamp_int(threads,0,4,0),'fps':clamp_int(fps,15,50,25)}
     channels.append(c); save_channels(channels)
     return {'ok':True,'channel':{'id':c['id'],'name':c['name'],'hls_url':f"/hls/{c['id']}/index.m3u8"}}
 
 @app.patch('/api/channels/{cid}')
-async def update_channel(cid: str,name: str=Form(...),source: str=Form(...),rtmp_destination: str=Form(''),qualities: str=Form('720p'),hls_time: int=Form(4),hls_list_size: int=Form(8),user_agent: str=Form(''),referer: str=Form(''),origin: str=Form(''),custom_headers: str=Form(''),watermark_text: str=Form(''),watermark_position: str=Form('bottom-right'),watermark_size: float=Form(6),watermark_opacity: float=Form(.72),watermark_color: str=Form('#FFFFFF'),watermark_weight: int=Form(700),watermark_margin: float=Form(3),watermark_outline: int=Form(2),watermark_outline_color: str=Form('#000000'),watermark_shadow: bool=Form(True),encoding_preset: str=Form('ultrafast'),threads: int=Form(0),fps: int=Form(25),quality_profile: str=Form('balanced'),x_admin_token: Optional[str]=Header(default=None)):
+async def update_channel(cid: str,name: str=Form(...),source: str=Form(...),rtmp_destination: str=Form(''),qualities: str=Form('720p'),hls_time: int=Form(6),hls_list_size: int=Form(12),user_agent: str=Form(''),referer: str=Form(''),origin: str=Form(''),custom_headers: str=Form(''),watermark_text: str=Form(''),watermark_position: str=Form('bottom-right'),watermark_size: float=Form(6),watermark_opacity: float=Form(.72),watermark_color: str=Form('#FFFFFF'),watermark_weight: int=Form(700),watermark_margin: float=Form(3),watermark_outline: int=Form(2),watermark_outline_color: str=Form('#000000'),watermark_shadow: bool=Form(True),encoding_preset: str=Form('ultrafast'),threads: int=Form(0),fps: int=Form(25),quality_profile: str=Form('balanced'),x_admin_token: Optional[str]=Header(default=None)):
     authorize(x_admin_token)
     name=name.strip()
     if not name or len(name)>80: raise HTTPException(400,'اسم القناة مطلوب وبحد أقصى 80 حرفاً')
@@ -377,25 +534,30 @@ async def update_channel(cid: str,name: str=Form(...),source: str=Form(...),rtmp
     if not c: raise HTTPException(404,'القناة غير موجودة')
     was=process_alive(cid)
     c.update({'name':name,'source':source,'rtmp_destination':rtmp_destination.strip(),
-        'qualities':normalize_qualities(qualities),'hls_time':max(2,min(10,hls_time)),
-        'hls_list_size':max(3,min(30,hls_list_size)),'user_agent':user_agent,'referer':referer,
+        'qualities':normalize_qualities(qualities),'hls_time':max(6,min(10,hls_time)),
+        'hls_list_size':max(12,min(30,hls_list_size)),'user_agent':user_agent,'referer':referer,
         'origin':origin,'custom_headers':custom_headers,'watermark_text':re.sub(r'[\r\n]+',' ',watermark_text).strip()[:120],
         'watermark_position':watermark_position,'watermark_size':clamp_float(watermark_size,2,15,6),'watermark_opacity':clamp_float(watermark_opacity,.1,1,.72),
         'watermark_color':watermark_color,'watermark_weight':700 if watermark_weight>=700 else 400,'watermark_margin':clamp_float(watermark_margin,0,20,3),
         'watermark_outline':clamp_int(watermark_outline,0,10,2),'watermark_outline_color':watermark_outline_color,'watermark_shadow':watermark_shadow,
-        'encoding_preset':encoding_preset,'quality_profile':quality_profile,'threads':clamp_int(threads,0,16,0),'fps':clamp_int(fps,15,50,25)})
+        'encoding_preset':encoding_preset,'quality_profile':quality_profile,'threads':clamp_int(threads,0,4,0),'fps':clamp_int(fps,15,50,25)})
     save_channels(channels)
-    if was: await start_process(c)
+    if was: await start_process(c,clean=True,mark_desired=True)
     return {'ok':True,'restarted':was,'message':'تم تحديث القناة وإعادة تشغيلها' if was else 'تم حفظ تعديلات القناة'}
 
 @app.post('/api/channels/{cid}/start')
 async def start_channel(cid: str,x_admin_token: Optional[str]=Header(default=None)):
-    authorize(x_admin_token); c=get_channel(cid); p=await start_process(c)
+    authorize(x_admin_token); c=get_channel(cid)
+    async with restart_locks[cid]: p=await start_process(c,clean=True,mark_desired=True)
     return {'ok':True,'pid':p.pid,'hls_url':f"/hls/{cid}/index.m3u8"}
 
 @app.post('/api/channels/{cid}/stop')
 async def stop_channel(cid: str,x_admin_token: Optional[str]=Header(default=None)):
-    authorize(x_admin_token); get_channel(cid); await stop_process(cid); return {'ok':True}
+    authorize(x_admin_token); get_channel(cid)
+    async with restart_locks[cid]:
+        await stop_process(cid,forget=True,cleanup_hls=True)
+    viewers.pop(cid,None)
+    return {'ok':True,'hls_files_deleted':True,'message':'تم إيقاف القناة وحذف ملفات HLS وTS'}
 
 @app.patch('/api/channels/{cid}/source')
 async def change_source(cid: str,source: str=Form(...),user_agent: str=Form(''),referer: str=Form(''),origin: str=Form(''),custom_headers: str=Form(''),rtmp_destination: str=Form(''),x_admin_token: Optional[str]=Header(default=None)):
@@ -404,12 +566,14 @@ async def change_source(cid: str,source: str=Form(...),user_agent: str=Form(''),
     channels=load_channels(); c=next((x for x in channels if x['id']==cid),None)
     if not c: raise HTTPException(404,'القناة غير موجودة')
     was=process_alive(cid); c.update({'source':source,'rtmp_destination':rtmp_destination.strip() if rtmp_destination else c.get('rtmp_destination',''),'user_agent':user_agent,'referer':referer,'origin':origin,'custom_headers':custom_headers}); save_channels(channels)
-    if was: await start_process(c)
+    if was: await start_process(c,clean=True,mark_desired=True)
     return {'ok':True,'restarted':was,'message':'تم تحديث المصدر والوجهة؛ قد يحدث انقطاع قصير أثناء إعادة الاتصال'}
 
 @app.delete('/api/channels/{cid}')
 async def delete_channel(cid: str,x_admin_token: Optional[str]=Header(default=None)):
-    authorize(x_admin_token); await stop_process(cid); viewers.pop(cid,None)
+    authorize(x_admin_token)
+    async with restart_locks[cid]: await stop_process(cid,forget=True,cleanup_hls=True)
+    viewers.pop(cid,None)
     for logo in LOGOS.glob(f'{cid}.*'): logo.unlink(missing_ok=True)
     (WATERMARK_TEXTS/f'{cid}.txt').unlink(missing_ok=True)
     save_channels([c for c in load_channels() if c['id']!=cid]); shutil.rmtree(HLS/cid,ignore_errors=True); return {'ok':True}
@@ -421,14 +585,21 @@ def channel_logs(cid: str,x_admin_token: Optional[str]=Header(default=None)):
 
 @app.on_event('startup')
 async def resume_channels():
+    global watchdog_task
     for c in load_channels():
         try:
             if c.get('id') and c.get('source'):
-                await start_process(c)
+                await start_process(c,clean=True,mark_desired=True)
         except Exception:
-            # Keep the web panel available even if one stream cannot be restored.
+            # The watchdog will retry failed channels while keeping the panel available.
             continue
+    watchdog_task=asyncio.create_task(supervise_channels())
 
 @app.on_event('shutdown')
 async def shutdown_processes():
-    for cid in list(processes): await stop_process(cid)
+    global watchdog_task
+    if watchdog_task:
+        watchdog_task.cancel()
+        try: await watchdog_task
+        except asyncio.CancelledError: pass
+    for cid in list(processes): await stop_process(cid,forget=True)

@@ -46,3 +46,31 @@ Added 144p (256x144) and 240p (426x240) renditions for low-bandwidth connections
 
 ## تسجيل الدخول
 تظهر شاشة دخول مستقلة قبل تحميل لوحة الإدارة. كلمة المرور لا تظهر في الواجهة أو في مخرجات سكربت التثبيت، وتبقى في ذاكرة الصفحة فقط حتى إغلاقها أو تحديثها.
+
+
+## v1.4.1 — Stream stability
+- Automatic HTTP/HLS reconnect attempts with bounded retry delay and read timeout.
+- Background watchdog restarts FFmpeg processes that exit unexpectedly, without deleting the existing HLS playlist on recovery.
+- HLS temporary segment writes and program-date-time tags reduce the chance of clients reading incomplete segments.
+- Safer defaults: 6-second segments and a 12-segment live window.
+- Per-variant encoder thread budgeting to reduce CPU oversubscription when multiple qualities are enabled.
+- Rotating FFmpeg logs and closing parent log descriptors to prevent unbounded file growth and descriptor leaks.
+- Dashboard polling slowed to reduce UI/API refresh pressure.
+
+- Threads are budgeted per output quality (automatic mode distributes available CPU cores across selected qualities; manual mode is capped at four threads per quality).
+
+
+## v1.5 — Railway-aware resource control and RTMP output
+- Detects actual container CPU quota and cpuset from cgroups instead of trusting host-visible CPU count.
+- Detects cgroup memory usage/limit for container-accurate RAM reporting in the dashboard API.
+- Budgets x264 encoder threads against the container CPU quota and the number of active output renditions.
+- RTMP tee output now selects the highest configured video rendition and its corresponding audio stream; HLS ABR remains available in parallel.
+- RTMP publishing uses low-buffer packet flushing and FLV metadata flags. RTMP is an output destination: provide a valid `rtmp://` or `rtmps://` ingest URL from your streaming provider/server.
+- Manual Stop now terminates the FFmpeg process group, waits for process exit, then removes the entire channel HLS directory, including `.ts`, `.m3u8`, and temporary segment files. The watchdog is prevented from restarting a manually stopped channel.
+- Start/Stop operations are serialized per channel to reduce races with the watchdog.
+
+## Railway deployment notes
+- Mount a Railway Volume at `/data` for channel configuration, logs, logos, and HLS output. The service currently assumes one active replica because channel state and HLS files are local to that volume; do not increase replicas for this single-instance architecture.
+- Keep the service HTTP target port at `8080` and health check at `/health`.
+- Railway allocates resources according to the workspace plan and configured per-replica limits. The application reads the container's actual cgroup limits; it cannot unlock resources or bandwidth that the Railway plan has not allocated.
+- RTMP/HLS egress is billed as network egress. Monitor Railway usage and set workspace usage limits as needed.
